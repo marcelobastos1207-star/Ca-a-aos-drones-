@@ -51,7 +51,7 @@
     border:2px solid var(--mint);background:rgba(3,16,12,.55);-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);touch-action:none}
   #btnFire{width:104px;height:104px;border-radius:50%;font-size:20px;letter-spacing:.14em;border-color:var(--coral);box-shadow:0 0 22px rgba(255,90,74,.35)}
   #btnFire:active,#btnFire.down{background:rgba(255,90,74,.45)}
-  #btnReload{width:72px;height:72px;border-radius:50%;font-size:11px;letter-spacing:.04em}
+  #btnSwap,#btnReload{width:72px;height:72px;border-radius:50%;font-size:11px;letter-spacing:.04em}
   #btnReload:active{background:rgba(92,242,200,.3)}
 
   #banner{position:fixed;left:0;right:0;top:30%;text-align:center;pointer-events:none;font-size:clamp(34px,10vw,64px);font-weight:700;
@@ -124,6 +124,7 @@
   <div class="bottom">
     <div class="ammo"><div id="pips"></div><span id="ammoTxt"></span></div>
     <div class="controls">
+      <button id="btnSwap" type="button">TROCAR</button>
       <button id="btnReload" type="button">RECARGA</button>
       <button id="btnFire" type="button">FOGO</button>
     </div>
@@ -140,8 +141,19 @@
   <button class="go" id="btnStart" type="button">▶ JOGAR</button>
   <button class="tac" id="btnMode" type="button"></button>
   <div class="row"><button class="tac" data-open="mConfig" type="button">⚙ AJUSTES</button><button class="tac" data-open="mRank" type="button">🏆 PLACAR</button></div>
+  <button class="tac" id="btnPvp" type="button">⚔ DUELO ONLINE (PvP)</button>
   <button class="tac" id="btnInstall" type="button">⬇ INSTALAR JOGO</button>
   <p class="sub" id="bestMenu">Jogue de pé, em local livre de obstáculos. A câmera e os sensores são usados só no seu aparelho.</p>
+</div></div>
+<div class="overlay modal" id="mPvp" hidden><div class="panel">
+  <h2>Duelo 1 contra 1</h2>
+  <p class="sub">Um cria a sala e o outro digita o código. Mire no adversário pela câmera. Jogue só com quem topou participar, em local seguro e sem outras pessoas por perto.</p>
+  <button class="tac" id="btnHost" type="button">CRIAR SALA</button>
+  <label>Código da sala<input id="code" maxlength="5" autocomplete="off" autocapitalize="characters"></label>
+  <button class="tac" id="btnJoin" type="button">ENTRAR NA SALA</button>
+  <p class="sub" id="net" role="status"></p>
+  <button class="tac" id="btnDuel" type="button" hidden>COMEÇAR DUELO</button>
+  <button class="tac" id="btnLeave" type="button">VOLTAR</button>
 </div></div>
 <div class="overlay modal" id="mConfig" hidden><div class="panel">
   <h2>Ajustes</h2>
@@ -290,7 +302,14 @@ const sfx = {
 const buzz = p => { try { navigator.vibrate && navigator.vibrate(p); } catch (e) {} };
 
 /* ---------- estado do jogo ---------- */
-const MAG = 12, RELOAD_T = 1.1, FIRE_GAP = 0.15, REACH = 1.8;
+const GUNS = [
+  { name: 'PISTOLA', mag: 12, gap: .25, rel: 1, dmg: 1, spread: 16, body: '#64748b', glow: '#00f3ff', len: .8, thick: 1 },
+  { name: 'RIFLE', mag: 30, gap: .1, rel: 1.6, dmg: 1, spread: 10, body: '#4d5d3a', glow: '#00ff88', len: 1.15, thick: 1 },
+  { name: 'ESCOPETA', mag: 6, gap: .8, rel: 2, dmg: 3, spread: 46, body: '#7c4a21', glow: '#ff5e00', len: 1, thick: 1.5 }
+];
+const REACH = 1.8;
+let gun = 0, MAG = 12, RELOAD_T = 1, FIRE_GAP = .25, mags = [];
+let pvp = false, conn = null, peer = null, rivalHp = 100, people = [], model = null;
 let state = 'menu';
 const MODES = ['Sobrevivência', 'Campanha', 'Contra o relógio'];
 const cfg = { mode: 0, diff: 1, vol: 80, sens: 5 };
@@ -302,7 +321,7 @@ let best = 0;
 try { best = +localStorage.getItem('cacadrones.best') || 0; } catch (e) {}
 
 function resetGame() {
-  timeLeft = 90; score = 0; hp = 100; ammo = MAG; reloading = false; reloadT = 0; nextShot = 0;
+  timeLeft = 90; score = 0; hp = 100; mags = GUNS.map(g => g.mag); equip(gun); reloading = false; reloadT = 0; rivalHp = 100; people = []; nextShot = 0;
   wave = 0; waveLeft = 0; spawnT = 0; waveBreak = 0.6; spawned = 0; kills = 0; shots = 0; hits = 0; firing.clear(); drag = null; combo = 0; comboT = 0; uid = 0;
   enemies = []; parts = []; tracer = recoil = shake = dmgFlash = hitMark = killMark = 0; lock = null;
   hudCache = {};
@@ -311,11 +330,45 @@ function resetGame() {
 /* ---------- HUD (DOM) ---------- */
 let hudCache = {};
 const pipsEl = $('pips');
-for (let i = 0; i < MAG; i++) pipsEl.appendChild(document.createElement('i'));
+function equip(i) {
+  gun = i; const g = GUNS[i]; MAG = g.mag; FIRE_GAP = g.gap; RELOAD_T = g.rel; ammo = mags[i]; reloading = false; hudCache.ammo = null;
+  pipsEl.replaceChildren(...Array.from({ length: MAG }, () => document.createElement('i')));
+}
+function swap(i) {
+  if (state !== 'play' || i === gun) return;
+  mags[gun] = ammo; equip(i); nextShot = clock + .35; sfx.click(); note('Arma: ' + GUNS[i].name);
+}
+// texturas geradas em canvas: metal escovado, parafusos e detalhe luminoso
+const skins = GUNS.map(g => {
+  const c = document.createElement('canvas'); c.width = 420; c.height = 200;
+  const x = c.getContext('2d'), t = g.thick, L = 250 * g.len;
+  x.beginPath();
+  x.rect(400 - L, 50, L, 34 * t); x.rect(230, 45, 170, 60);
+  x.moveTo(320, 100); x.lineTo(385, 100); x.lineTo(415, 195); x.lineTo(350, 195); x.closePath();
+  if (g.mag === 30) x.rect(255, 100, 40, 80);
+  const m = x.createLinearGradient(0, 40, 0, 190); m.addColorStop(0, '#e2e8f0'); m.addColorStop(.2, g.body); m.addColorStop(1, '#0b1018');
+  x.fillStyle = m; x.fill(); x.save(); x.clip();
+  for (let y = 0; y < 200; y += 3) { x.fillStyle = Math.random() > .5 ? '#ffffff18' : '#00000030'; x.fillRect(0, y, 420, 1); }
+  for (let i = 0; i < 9; i++) { x.fillStyle = '#00000055'; x.fillRect(322 + i * 3, 115 + i * 9, 70, 3); }
+  x.restore();
+  x.shadowColor = x.fillStyle = g.glow; x.shadowBlur = 12; x.fillRect(420 - L, 62, L * .65, 5);
+  x.fillRect(400 - L, 38, 10, 12); x.shadowBlur = 0; x.fillStyle = '#cbd5e1';
+  for (const p of [250, 310, 380]) { x.beginPath(); x.arc(p, 90, 4, 0, TAU); x.fill(); }
+  return c;
+});
+function gunPose() {
+  const w = Math.min(W * .7, 360), x = W * .88, y = H - 150 + recoil * 14 + (reloading ? 60 : 0);
+  return { w, x, y, a: Math.atan2(y - H / 2, x - W / 2) };
+}
+function drawGun() {
+  const p = gunPose(), k = p.w / 420;
+  ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.a); ctx.drawImage(skins[gun], -300 * k, -75 * k, p.w, 200 * k); ctx.restore();
+}
 function setText(id, v) { if (hudCache[id] !== v) { hudCache[id] = v; $(id).textContent = v; } }
 function updateHud() {
   setText('score', String(score)); setText('wave', cfg.mode === 2 ? Math.ceil(timeLeft) + 's' : Math.max(wave, 1) + (cfg.mode === 1 ? '/5' : ''));
   setText('waveLbl', cfg.mode === 2 ? 'TEMPO' : 'ONDA');
+  if (pvp) { setText('wave', String(rivalHp)); setText('waveLbl', 'RIVAL'); }
   setText('combo', combo >= 2 ? 'x' + Math.min(combo, 5) + ' COMBO' : '');
   const hpw = Math.max(0, hp) + '%';
   if (hudCache.hp !== hpw) { hudCache.hp = hpw; $('hp').style.width = hpw; $('hp').classList.toggle('low', hp < 35); }
@@ -346,7 +399,7 @@ function aimTarget() {
   for (const e of enemies) {
     if (!e.vis) continue;
     const dd = Math.hypot(e.sx - W / 2, e.sy - H / 2);
-    if (dd < e.sr * 1.1 + 16 && (!best || e.dist < best.dist)) best = e;
+    if (dd < e.sr * 1.1 + GUNS[gun].spread && (!best || e.dist < best.dist)) best = e;
   }
   return best;
 }
@@ -357,9 +410,14 @@ function fire() {
   if (ammo <= 0) { sfx.click(); nextShot = now + .3; reload(); return; }
   ammo--; hudCache.ammo = null; nextShot = now + FIRE_GAP;
   shots++; recoil = 1; tracer = 1; sfx.shot(); buzz(8);
+  if (pvp) {
+    if (rivalInSight() && conn) { hits++; hitMark = 1; sfx.hit(); conn.send({ t: 'hit', d: GUNS[gun].dmg * (gun === 2 ? 10 : 8) }); }
+    if (ammo === 0) reload();
+    return;
+  }
   const e = aimTarget();
   if (e) {
-    hits++; e.hp--; e.flash = 1;
+    hits++; e.hp -= GUNS[gun].dmg; e.flash = 1;
     if (e.hp <= 0) kill(e); else { hitMark = 1; sfx.hit(); }
   }
   if (ammo === 0) reload();
@@ -413,6 +471,7 @@ function endGame(win) {
     try { localStorage.setItem('cacadrones.rank', JSON.stringify(rank)); } catch (e) {}
   }
   document.querySelector('#over h1').textContent = win ? 'Campanha vencida' : 'Missão encerrada';
+  if (pvp) { document.querySelector('#over h1').textContent = win ? 'Você venceu o duelo' : 'Duelo encerrado'; $('oBest').textContent = 'Para revanche, os dois tocam em Jogar de novo.'; }
   $('hud').hidden = true; $('over').hidden = false;
 }
 
@@ -426,9 +485,9 @@ function update(dt) {
   if (reloading) { reloadT -= dt; if (reloadT <= 0) { reloading = false; ammo = MAG; hudCache.ammo = null; } }
   if (firing.size) fire();
 
-  if (cfg.mode === 2) { timeLeft -= dt; if (timeLeft <= 0) { timeLeft = 0; endGame(); return; } }
+  if (cfg.mode === 2 && !pvp) { timeLeft -= dt; if (timeLeft <= 0) { timeLeft = 0; endGame(); return; } }
   // ondas
-  if (waveBreak > 0) {
+  if (pvp) {} else if (waveBreak > 0) {
     waveBreak -= dt;
     if (waveBreak <= 0) startWave(wave + 1);
   } else {
@@ -587,7 +646,7 @@ function drawCrosshair(t) {
       ctx.beginPath(); ctx.moveTo(e.sx + sx * s, e.sy + sy * (s - l)); ctx.lineTo(e.sx + sx * s, e.sy + sy * s); ctx.lineTo(e.sx + sx * (s - l), e.sy + sy * s); ctx.stroke();
     }
     ctx.font = FONT; ctx.textAlign = 'center'; ctx.fillStyle = '#ffd9d4';
-    ctx.fillText((e.type === 'tank' ? 'BLINDADO ' : e.type === 'fast' ? 'VELOZ ' : 'DRONE ') + String(e.id).padStart(2, '0') + '  ·  ' + e.dist.toFixed(1) + ' m' + (e.type === 'tank' ? '  ·  ' + '●'.repeat(e.hp) : ''), e.sx, e.sy + s + 18);
+    ctx.fillText((e.type === 'tank' ? 'BLINDADO ' : e.type === 'fast' ? 'VELOZ ' : 'DRONE ') + String(e.id).padStart(2, '0') + '  ·  ' + e.dist.toFixed(1) + ' m' + (e.type === 'tank' ? '  ·  ' + '●'.repeat(Math.max(0, e.hp)) : ''), e.sx, e.sy + s + 18);
     ctx.restore();
   }
 }
@@ -607,12 +666,14 @@ function draw() {
   if (shake > 0) ctx.translate((Math.random() - .5) * 14 * shake, (Math.random() - .5) * 14 * shake);
   if (tracer > 0) {
     ctx.strokeStyle = 'rgba(255,240,200,' + tracer + ')'; ctx.lineWidth = 3 * tracer + 1; ctx.shadowColor = '#ffb524'; ctx.shadowBlur = 10;
-    ctx.beginPath(); ctx.moveTo(W - 66, H - 96); ctx.lineTo(W / 2, H / 2); ctx.stroke(); ctx.shadowBlur = 0;
+    ctx.beginPath(); const gp = gunPose(), m = gp.w * .5; ctx.moveTo(gp.x - Math.cos(gp.a) * m, gp.y - Math.sin(gp.a) * m); ctx.lineTo(W / 2, H / 2); ctx.stroke(); ctx.shadowBlur = 0;
   }
   const vis = enemies.filter(e => e.vis).sort((a, b) => b.dist - a.dist);
   for (const e of vis) drawDrone(e, t);
   drawParts();
   ctx.restore();
+  if (pvp) drawPeople();
+  drawGun();
   drawIndicators(t);
   drawCrosshair(t);
   if (dmgFlash > 0) edgeGlow(dmgFlash * .75);
@@ -739,6 +800,7 @@ document.querySelectorAll('[data-open]').forEach(b => b.onclick = () => {
 });
 document.querySelectorAll('[data-close]').forEach(b => b.onclick = () => b.closest('.overlay').hidden = true);
 function toMenu() {
+  leave();
   token++; state = 'menu';
   if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop());
   video.srcObject = null; camOn = false;
@@ -758,6 +820,83 @@ $('btnInstall').onclick = async () => {
   $('mInstall').hidden = false;
 };
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+/* ---------- troca de arma ---------- */
+$('btnSwap').addEventListener('pointerdown', ev => { ev.preventDefault(); swap((gun + 1) % GUNS.length); });
+window.addEventListener('keydown', ev => { if ('123'.includes(ev.key)) swap(+ev.key - 1); });
+
+/* ---------- PvP ---------- */
+const loadJs = src => new Promise((ok, no) => { const el = document.createElement('script'); el.src = src; el.onload = ok; el.onerror = () => { el.remove(); no(); }; document.head.appendChild(el); });
+const CDN = 'https://cdn.jsdelivr.net/npm/';
+const net = t => $('net').textContent = t;
+function leave() {
+  $('btnDuel').textContent = 'COMEÇAR DUELO';
+  $('btnDuel').disabled = false; $('btnDuel').onclick = prepare;
+  pvp = false; const p = peer; peer = null; conn = null; if (p) p.destroy();
+  $('btnDuel').hidden = true; net('');
+}
+function link(c) {
+  conn = c;
+  c.on('open', () => { pvp = true; net('Adversário conectado!'); $('btnDuel').hidden = false; });
+  c.on('data', m => {
+    if (m.t === 'hit' && state === 'play') {
+      hurtPlayer({ dmg: m.d / cfg.diff });
+      c.send({ t: 'hp', hp: Math.max(0, hp) });
+    } else if (m.t === 'hp') { rivalHp = m.hp; if (m.hp <= 0 && (state === 'play' || state === 'pause')) { $('pause').hidden = true; endGame(true); } }
+  });
+  c.on('close', () => { if (conn !== c) return; const playing = state !== 'menu'; leave(); if (playing) toMenu(); note('O adversário saiu do duelo.'); });
+}
+async function connect(host) {
+  const code = host ? Math.random().toString(36).slice(2, 7).toUpperCase() : $('code').value.trim().toUpperCase();
+  if (!host && code.length !== 5) return net('Digite o código de 5 caracteres.');
+  leave(); net('Conectando…');
+  try {
+    if (!window.Peer) await loadJs(CDN + 'peerjs@1.5.4/dist/peerjs.min.js');
+  } catch (e) { return net('Sem conexão. Verifique a internet e tente de novo.'); }
+  peer = host ? new Peer('cacadrones-' + code) : new Peer();
+  peer.on('error', () => net('Não foi possível conectar. Confira o código ou crie outra sala.'));
+  peer.on('open', () => { if (host) { $('code').value = code; net('Sala criada. Passe o código ' + code + ' ao adversário.'); } else link(peer.connect('cacadrones-' + code, { reliable: true })); });
+  if (host) peer.on('connection', c => { if (conn) c.close(); else link(c); });
+}
+async function detect() {
+  if (pvp && state === 'play' && camOn && model && video.videoWidth) {
+    const found = await model.detect(video).catch(() => []);
+    const k = Math.max(W / video.videoWidth, H / video.videoHeight), ox = (W - video.videoWidth * k) / 2, oy = (H - video.videoHeight * k) / 2;
+    people = found.filter(f => f.class === 'person' && f.score > .55).map(f => ({ x: f.bbox[0] * k + ox, y: f.bbox[1] * k + oy, w: f.bbox[2] * k, h: f.bbox[3] * k, at: performance.now() }));
+  }
+  setTimeout(detect, 150);
+}
+detect();
+const fresh = () => people.filter(p => performance.now() - p.at < 700);
+const rivalInSight = () => fresh().some(p => W / 2 > p.x + p.w * .1 && W / 2 < p.x + p.w * .9 && H / 2 > p.y && H / 2 < p.y + p.h);
+function drawPeople() {
+  ctx.save(); ctx.strokeStyle = ctx.fillStyle = '#ff5a4a'; ctx.lineWidth = 3; ctx.font = FONT;
+  for (const p of fresh()) { ctx.strokeRect(p.x, p.y, p.w, p.h); ctx.fillText('ADVERSÁRIO', p.x + 4, p.y + 18); }
+  ctx.restore();
+}
+$('btnPvp').onclick = () => $('mPvp').hidden = false;
+$('btnHost').onclick = () => connect(true);
+$('btnJoin').onclick = () => connect(false);
+$('btnLeave').onclick = () => { leave(); $('mPvp').hidden = true; };
+const prepare = async () => {
+  const b = $('btnDuel'); b.disabled = true; audio();
+  // permissão de movimento (iOS) precisa sair direto do toque
+  try { if (window.DeviceOrientationEvent && DeviceOrientationEvent.requestPermission) await DeviceOrientationEvent.requestPermission(); } catch (e) {}
+  net('Carregando o detector de pessoas…');
+  try {
+    if (!model) {
+      await loadJs(CDN + '@tensorflow/tfjs@4.22.0/dist/tf.min.js');
+      await loadJs(CDN + '@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
+      model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+    }
+  } catch (e) { b.disabled = false; return net('Falha ao carregar o detector. Tente de novo.'); }
+  b.disabled = false; if (!pvp) return;
+  net('Pronto! Toque novamente para entrar.');
+  b.textContent = 'ENTRAR NA ARENA';
+  b.onclick = () => { $('mPvp').hidden = true; begin(); b.onclick = prepare; };
+};
+$('btnDuel').onclick = prepare;
+$('btnLeave').addEventListener('click', () => $('btnDuel').onclick = prepare);
 
 /* ---------- início ---------- */
 let started = false, wakeLock = null;
